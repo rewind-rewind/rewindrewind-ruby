@@ -64,7 +64,11 @@ put an admin key, which starts with `rr_`, in application code.
 | `environment` | `REWINDREWIND_ENVIRONMENT`, `RACK_ENV`, then `RAILS_ENV` | Required; trimmed and limited to 64 characters |
 | `release` | `REWINDREWIND_RELEASE` | Optional release or Git SHA |
 | `tags` | `{}` | Merged into exception tags and event properties |
-| `timeout` | `REWINDREWIND_TIMEOUT`, then `2.0` seconds | Open, read, and write timeout |
+| `timeout` | `REWINDREWIND_TIMEOUT`, then `5.0` seconds | Open, read, and write timeout for one request, on the worker thread |
+| `background_worker_threads` | `REWINDREWIND_BACKGROUND_WORKER_THREADS`, then `1` | `0` sends each capture on the calling thread |
+| `background_worker_max_queue` | `100` | A capture made while the queue is full is dropped |
+| `shutdown_timeout` | `2.0` seconds | How long the process waits at exit to deliver queued captures |
+| `max_retries` | `2` | Extra background attempts after no answer, a 429, or a 5xx |
 | `enabled` | `true` | Set to `false` to disable all capture |
 | `logger` | `nil` | Receives warnings for swallowed failures |
 | `project_root` | Bundler root, then current directory | Used for `in_app` stack frames |
@@ -90,9 +94,47 @@ RewindRewind.capture_exception(
 )
 ```
 
-Capture calls never raise into application code. They return `true` for a
-successful HTTP response and `false` when disabled, excluded, or unsuccessful.
-Transport and serialization failures are logged when `logger` is configured.
+Capture calls never raise into application code. They return `true` when the
+capture is queued, and `false` when the SDK is disabled, the exception is
+excluded, or the queue is full. Transport and serialization failures are logged
+when `logger` is configured.
+
+## Delivery
+
+A background thread sends captures, so the code that captures never waits on
+the network. This is the same model as sentry-ruby, and it needs no job
+processor:
+
+- The queue holds `background_worker_max_queue` captures. When it is full, a
+  capture is dropped and logged; the caller is never blocked.
+- The worker keeps one keep-alive connection. It retries a delivery that got no
+  answer, a 429, or a 5xx up to `max_retries` times with backoff.
+- The worker starts on the first capture and starts again after a fork, so each
+  Puma or Unicorn worker process sends its own captures.
+- At exit, the process waits up to `shutdown_timeout` seconds for the queue to
+  empty. Call `RewindRewind.flush` to wait at another point, for example at the
+  end of a short script.
+
+Every capture carries an `event_id`, and RewindRewind stores one copy per id.
+A retry from the worker or from your own code is never stored twice.
+
+Pass `sync: true` to send on the calling thread and get back whether the server
+accepted the capture. Pass a stable `event_id:`, such as the id of the record
+you deliver, so a job can retry freely. A value that is not a UUID is hashed to
+one:
+
+```ruby
+delivered = RewindRewind.capture_event(
+  app_event.name,
+  properties: app_event.properties,
+  event_id:   app_event.id,
+  sync:       true
+)
+raise DeliveryError, "RewindRewind rejected AppEvent #{app_event.id}" unless delivered
+```
+
+Set `background_worker_threads` to `0` to make every capture synchronous, for
+example in tests.
 
 ## Capturing events
 

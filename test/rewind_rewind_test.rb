@@ -7,6 +7,10 @@ require "minitest/autorun"
 require "socket"
 require "rewind_rewind"
 
+# These tests read what the server received right after capturing, so they
+# send synchronously; BackgroundDeliveryTest covers the background worker.
+ENV["REWINDREWIND_BACKGROUND_WORKER_THREADS"] = "0"
+
 class RewindRewindTest < Minitest::Test
   def teardown
     RewindRewind.reset!
@@ -568,5 +572,190 @@ class RewindRewindTest < Minitest::Test
       headers[key.downcase] = value.strip
     end
     headers
+  end
+end
+
+class BackgroundDeliveryTest < Minitest::Test
+  UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+
+  def teardown
+    RewindRewind.reset!
+  end
+
+  # A server that answers each request with the next status in `statuses`
+  # (202 once they run out) after `delay` seconds, and keeps connections open.
+  class FakeServer
+    attr_reader :requests, :connections, :endpoint
+
+    def initialize(statuses: [], delay: 0)
+      @statuses = statuses.dup
+      @delay = delay
+      @requests = Queue.new
+      @connections = 0
+      @server = TCPServer.new("127.0.0.1", 0)
+      @endpoint = "http://127.0.0.1:#{@server.addr[1]}"
+      @thread = Thread.new { loop { serve(@server.accept) } }
+    end
+
+    def close
+      @thread.kill
+      @server.close
+    end
+
+    def take(count, timeout: 5)
+      Array.new(count) { @requests.pop(timeout: timeout) }
+    end
+
+    private
+
+    def serve(socket)
+      @connections += 1
+      Thread.new do
+        while (line = socket.gets)
+          _method, path, = line.split(" ")
+          headers = {}
+          while (header = socket.gets) && !header.strip.empty?
+            key, value = header.strip.split(":", 2)
+            headers[key.downcase] = value.strip
+          end
+          body = JSON.parse(socket.read(headers.fetch("content-length", "0").to_i))
+          sleep(@delay) if @delay.positive?
+          status = @statuses.shift || 202
+          @requests << { path: path, body: body, status: status }
+          socket.write("HTTP/1.1 #{status} X\r\nContent-Length: 2\r\nRetry-After: 0.05\r\n\r\n{}")
+        end
+      rescue IOError, SystemCallError
+        nil
+      ensure
+        socket.close
+      end
+    end
+  end
+
+  def configure(server, **settings)
+    RewindRewind.configure do |c|
+      c.api_key = "rrpub_k"
+      c.endpoint = server.endpoint
+      c.environment = "production"
+      c.background_worker_threads = 1
+      settings.each { |key, value| c.public_send("#{key}=", value) }
+    end
+  end
+
+  def test_capture_returns_before_the_server_answers
+    server = FakeServer.new(delay: 0.5)
+    configure(server)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_equal true, RewindRewind.capture_event("signup")
+    assert_equal true, RewindRewind.capture_exception(RuntimeError.new("boom"))
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.2
+
+    assert RewindRewind.flush(5)
+    event, exception = server.take(2)
+    assert_equal "/v1/events", event[:path]
+    assert_match UUID, event[:body]["event_id"]
+    assert_equal "/v1/exceptions", exception[:path]
+    assert_match UUID, exception[:body]["event_id"]
+    refute_equal event[:body]["event_id"], exception[:body]["event_id"]
+  ensure
+    server&.close
+  end
+
+  def test_retries_with_the_same_event_id
+    server = FakeServer.new(statuses: [503, 429])
+    configure(server)
+    RewindRewind.capture_event("signup")
+    assert RewindRewind.flush(5)
+    attempts = server.take(3)
+    assert_equal [503, 429, 202], attempts.map { |attempt| attempt[:status] }
+    assert_equal 1, attempts.map { |attempt| attempt[:body]["event_id"] }.uniq.size
+  ensure
+    server&.close
+  end
+
+  def test_gives_up_after_max_retries_and_on_a_client_error
+    server = FakeServer.new(statuses: [500, 500, 400])
+    configure(server, max_retries: 1)
+    RewindRewind.capture_event("a")
+    RewindRewind.capture_event("b")
+    assert RewindRewind.flush(5)
+    assert_equal [500, 500, 400], server.take(3).map { |attempt| attempt[:status] }
+    assert_nil server.requests.pop(timeout: 0.2)
+  ensure
+    server&.close
+  end
+
+  def test_keeps_one_connection_for_many_captures
+    server = FakeServer.new
+    configure(server)
+    5.times { |i| RewindRewind.capture_event("e#{i}") }
+    assert RewindRewind.flush(5)
+    assert_equal 5, server.take(5).size
+    assert_equal 1, server.connections
+  ensure
+    server&.close
+  end
+
+  def test_drops_a_capture_when_the_queue_is_full
+    server = FakeServer.new(delay: 0.3)
+    configure(server, background_worker_max_queue: 1)
+    results = Array.new(4) { RewindRewind.capture_event("burst") }
+    assert_equal true, results.first
+    assert_includes results, false
+    assert RewindRewind.flush(5)
+  ensure
+    server&.close
+  end
+
+  def test_sync_reports_the_outcome
+    server = FakeServer.new(statuses: [202, 400])
+    configure(server)
+    assert_equal true, RewindRewind.capture_event("job.delivered", sync: true)
+    assert_equal false, RewindRewind.capture_event("job.delivered", sync: true)
+    assert_equal 2, server.take(2).size
+  ensure
+    server&.close
+  end
+
+  def test_event_id_is_kept_or_hashed_to_a_stable_uuid
+    server = FakeServer.new
+    configure(server)
+    given = "0F8FAD5B-D9CB-469F-A165-70867728950E"
+    RewindRewind.capture_event("a", event_id: given, sync: true)
+    RewindRewind.capture_event("b", event_id: 42, sync: true)
+    RewindRewind.capture_event("c", event_id: "42", sync: true)
+    ids = server.take(3).map { |request| request[:body]["event_id"] }
+    assert_equal given.downcase, ids[0]
+    assert_match UUID, ids[1]
+    assert_equal ids[1], ids[2]
+  ensure
+    server&.close
+  end
+
+  def test_a_forked_child_starts_its_own_worker
+    skip "fork is not available" unless Process.respond_to?(:fork)
+
+    server = FakeServer.new
+    configure(server)
+    RewindRewind.capture_event("parent")
+    assert RewindRewind.flush(5)
+    pid = fork do
+      RewindRewind.capture_event("child")
+      exit!(RewindRewind.flush(5) ? 0 : 1)
+    end
+    Process.wait(pid)
+    assert_equal 0, $?.exitstatus
+    assert_equal %w[parent child], server.take(2).map { |request| request[:body]["type"] }
+  ensure
+    server&.close
+  end
+
+  def test_threads_zero_sends_synchronously
+    server = FakeServer.new
+    configure(server, background_worker_threads: 0)
+    assert_equal true, RewindRewind.capture_event("inline")
+    assert_equal 1, server.requests.size
+  ensure
+    server&.close
   end
 end

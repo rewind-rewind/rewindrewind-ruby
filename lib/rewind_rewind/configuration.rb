@@ -10,7 +10,11 @@ module RewindRewind
   # override anything explicitly via {RewindRewind.configure}.
   class Configuration
     DEFAULT_ENDPOINT = "https://rewindrewind.com"
-    DEFAULT_TIMEOUT  = 2.0
+    DEFAULT_TIMEOUT  = 5.0
+    DEFAULT_BACKGROUND_WORKER_THREADS = 1
+    DEFAULT_BACKGROUND_WORKER_MAX_QUEUE = 100
+    DEFAULT_SHUTDOWN_TIMEOUT = 2.0
+    DEFAULT_MAX_RETRIES = 2
     MAX_ENVIRONMENT_LENGTH = 64
 
     # Default denylist for sensitive-data scrubbing. Any hash value whose KEY
@@ -82,8 +86,26 @@ module RewindRewind
     # @return [Hash] tags merged into every captured payload.
     attr_accessor :tags
 
-    # @return [Float] open/read timeout in seconds for transport requests.
+    # @return [Float] open/read timeout in seconds for one transport request.
+    #   Captures are sent in the background, so this bounds a worker thread,
+    #   not the caller.
     attr_accessor :timeout
+
+    # @return [Integer] threads that send captures in the background. 0 sends
+    #   each capture synchronously on the calling thread instead (for tests,
+    #   or a process that must not start threads).
+    attr_accessor :background_worker_threads
+
+    # @return [Integer] captures that may wait for a worker thread. A capture
+    #   made while the queue is full is dropped, never blocking the caller.
+    attr_accessor :background_worker_max_queue
+
+    # @return [Float] seconds the process waits at exit for queued captures.
+    attr_accessor :shutdown_timeout
+
+    # @return [Integer] extra attempts for a background delivery that got no
+    #   answer, a 429, or a 5xx.
+    attr_accessor :max_retries
 
     # @return [Boolean] master switch; when false nothing is sent.
     attr_accessor :enabled
@@ -110,6 +132,11 @@ module RewindRewind
       @release     = ENV["REWINDREWIND_RELEASE"]
       @tags        = {}
       @timeout     = (ENV["REWINDREWIND_TIMEOUT"] || DEFAULT_TIMEOUT).to_f
+      @background_worker_threads =
+        (ENV["REWINDREWIND_BACKGROUND_WORKER_THREADS"] || DEFAULT_BACKGROUND_WORKER_THREADS).to_i
+      @background_worker_max_queue = DEFAULT_BACKGROUND_WORKER_MAX_QUEUE
+      @shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT
+      @max_retries = DEFAULT_MAX_RETRIES
       @enabled     = true
       @logger      = nil
       @sensitive_fields = DEFAULT_SENSITIVE_FIELDS

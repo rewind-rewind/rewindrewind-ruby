@@ -1,23 +1,30 @@
 # frozen_string_literal: true
 
-require "json"
-require "net/http"
-require "openssl"
-require "uri"
+require "digest"
+require "securerandom"
 
 require_relative "backtrace"
+require_relative "transport"
+require_relative "worker"
 
 module RewindRewind
-  # Transport + payload assembly for the RewindRewind ingest API.
+  # Payload assembly and delivery for the RewindRewind ingest API.
   #
   # A Client is framework-agnostic: it depends only on a {Configuration} and the
   # Ruby standard library. Capture methods never raise into the caller — any
   # transport or serialisation failure is swallowed and logged.
+  #
+  # Captures are sent by a background {Worker}, so the caller never waits on
+  # the network. Pass `sync: true` when the caller needs to know the outcome
+  # (for example a job that retries a delivery until it lands). Every capture
+  # carries an `event_id`; the server stores one copy per id, so any retry is
+  # safe.
   class Client
     EXCEPTIONS_PATH = "/v1/exceptions"
     EVENTS_PATH     = "/v1/events"
     PLATFORM        = "ruby"
     MAX_FRAMES      = 50
+    UUID_PATTERN    = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
 
     # Replacement value written in place of a redacted sensitive field.
     FILTERED = "[FILTERED]"
@@ -32,6 +39,21 @@ module RewindRewind
 
     def initialize(configuration)
       @configuration = configuration
+      @transport = Transport.new(configuration)
+      @worker = Worker.new(configuration, @transport)
+    end
+
+    # Wait for queued captures to be delivered.
+    # @param timeout [Numeric, nil] seconds; defaults to `shutdown_timeout`.
+    # @return [Boolean] true when the queue emptied in time.
+    def flush(timeout = nil)
+      @worker.flush(timeout || configuration.shutdown_timeout)
+    end
+
+    # Flush, then stop the worker threads. The client sends nothing after this.
+    def close(timeout = nil)
+      @worker.close(timeout || configuration.shutdown_timeout)
+      @transport.close
     end
 
     # Capture a Ruby exception (or any object responding to #message/#backtrace).
@@ -45,16 +67,19 @@ module RewindRewind
     # @param request [Hash, nil] request context (method/path/url/...)
     # @param environment [String, nil] per-call environment override
     # @param release [String, nil] per-call release override
-    # @return [Boolean] true on 2xx, false otherwise (never raises)
+    # @param event_id [String, nil] see {#capture_event}
+    # @param sync [Boolean] see {#capture_event}
+    # @return [Boolean] see {#capture_event} (never raises)
     def capture_exception(exception, level: "error", fingerprint: nil, tags: {},
                           extra: {}, identity: nil, request: nil, environment: nil,
-                          release: nil)
+                          release: nil, event_id: nil, sync: false)
       if excluded_exception?(exception)
         log_dropped(exception)
         return false
       end
 
       payload = {
+        event_id: resolve_event_id(event_id),
         timestamp: now_ms,
         environment: resolve_environment(environment),
         release: release || configuration.release,
@@ -73,7 +98,7 @@ module RewindRewind
         extra: presence(extra)
       }
 
-      post(EXCEPTIONS_PATH, payload)
+      deliver(EXCEPTIONS_PATH, payload, sync)
     rescue StandardError => e
       log_failure(:capture_exception, e)
       false
@@ -82,12 +107,20 @@ module RewindRewind
     # Capture a product/analytics event.
     #
     # @param type [String] event name (REQUIRED)
-    # @return [Boolean] true on 2xx, false otherwise (never raises)
+    # @param event_id [String, nil] a stable id for this event, such as the id
+    #   of the record a job is delivering. Every send of the same id is stored
+    #   once, so a job may retry freely. A UUID is sent as is; any other value
+    #   is hashed to one. Defaults to a new random UUID per capture.
+    # @param sync [Boolean] send on the calling thread and report the outcome,
+    #   instead of queueing for the background worker.
+    # @return [Boolean] with `sync: false`, whether the capture was queued;
+    #   with `sync: true`, whether the server accepted it (never raises)
     def capture_event(type, properties: {}, identity_id: nil, anonymous_id: nil,
-                      source: nil, environment: nil, release: nil)
+                      source: nil, environment: nil, release: nil, event_id: nil, sync: false)
       raise ArgumentError, "event type is required" if blank?(type)
 
       payload = {
+        event_id: resolve_event_id(event_id),
         type: type.to_s,
         environment: resolve_environment(environment),
         release: release || configuration.release,
@@ -97,7 +130,7 @@ module RewindRewind
         properties: merged_tags(properties)
       }
 
-      post(EVENTS_PATH, payload)
+      deliver(EVENTS_PATH, payload, sync)
     rescue StandardError => e
       log_failure(:capture_event, e)
       false
@@ -150,31 +183,26 @@ module RewindRewind
       nil
     end
 
-    def post(path, body)
-      uri = URI.parse("#{configuration.endpoint}#{path}")
-      request = Net::HTTP::Post.new(uri)
-      request["Authorization"] = "Bearer #{configuration.api_key}"
-      request["Content-Type"]  = "application/json"
-      request["User-Agent"]    = "rewind_rewind-ruby/#{RewindRewind::VERSION}"
-      request.body = JSON.generate(scrub_payload(compact(body)))
+    def deliver(path, payload, sync)
+      body = scrub_payload(compact(payload))
+      return @worker.enqueue(path, body) unless sync || configuration.background_worker_threads.to_i <= 0
 
-      response = http_for(uri).request(request)
-      success = response.code.to_i.between?(200, 299)
-      log_failure(path, "server returned #{response.code}") unless success
-      success
+      result = @transport.post(path, body)
+      log_failure(path, result.to_s) unless result.success?
+      result.success?
     end
 
-    def http_for(uri)
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = uri.scheme == "https"
-      if http.use_ssl?
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-        http.min_version = OpenSSL::SSL::TLS1_2_VERSION
-      end
-      http.open_timeout = configuration.timeout
-      http.read_timeout = configuration.timeout
-      http.write_timeout = configuration.timeout if http.respond_to?(:write_timeout=)
-      http
+    # A caller's id is kept when it is a UUID, and otherwise hashed to one, so
+    # an integer primary key works as well as a UUID.
+    def resolve_event_id(value)
+      return SecureRandom.uuid if blank?(value)
+
+      id = value.to_s.strip
+      return id.downcase if UUID_PATTERN.match?(id)
+
+      hex = Digest::SHA256.hexdigest("rewind_rewind:event_id:#{id}")
+      variant = ((hex[16].to_i(16) & 0x3) | 0x8).to_s(16)
+      "#{hex[0, 8]}-#{hex[8, 4]}-8#{hex[13, 3]}-#{variant}#{hex[17, 3]}-#{hex[20, 12]}"
     end
 
     def resolve_environment(override)

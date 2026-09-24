@@ -37,9 +37,12 @@ module RewindRewind
     # @return [RewindRewind::Configuration]
     def configure
       mutex.synchronize do
+        previous = @client
         @configuration = Configuration.new
         yield @configuration if block_given?
         @client = @configuration.usable? ? Client.new(@configuration) : nil
+        previous&.close
+        install_exit_flush
         @configuration
       end
     end
@@ -59,7 +62,8 @@ module RewindRewind
       !@client.nil?
     end
 
-    # Report an exception. No-ops (returning false) when unconfigured, and
+    # Report an exception. It is queued for the background worker unless
+    # `sync: true` is passed. No-ops (returning false) when unconfigured, and
     # never raises into the caller.
     #
     # @see RewindRewind::Client#capture_exception
@@ -73,7 +77,8 @@ module RewindRewind
       false
     end
 
-    # Report a product/analytics event.
+    # Report a product/analytics event. It is queued for the background worker
+    # unless `sync: true` is passed; pass a stable `event_id:` when retrying.
     #
     # @see RewindRewind::Client#capture_event
     # @return [Boolean]
@@ -83,6 +88,17 @@ module RewindRewind
       @client.capture_event(type, **options)
     rescue StandardError => e
       log_internal_failure(:capture_event, e)
+      false
+    end
+
+    # Wait for queued captures to be delivered.
+    # @param timeout [Numeric, nil] seconds; defaults to `shutdown_timeout`.
+    # @return [Boolean] true when the queue emptied in time (or nothing is configured).
+    def flush(timeout = nil)
+      client = @client
+      client.nil? || client.flush(timeout)
+    rescue StandardError => e
+      log_internal_failure(:flush, e)
       false
     end
 
@@ -118,12 +134,23 @@ module RewindRewind
     # @return [void]
     def reset!
       mutex.synchronize do
+        @client&.close(0)
         @configuration = nil
         @client = nil
       end
     end
 
     private
+
+    # Deliver what is still queued when the process exits, for up to
+    # `shutdown_timeout` seconds. Registered once; a forked child inherits it
+    # and flushes its own queue.
+    def install_exit_flush
+      return if @exit_flush_installed
+
+      @exit_flush_installed = true
+      at_exit { @client&.close }
+    end
 
     def mutex
       @mutex ||= Mutex.new
