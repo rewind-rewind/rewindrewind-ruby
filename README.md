@@ -1,20 +1,14 @@
 # RewindRewind Ruby SDK
 
-The official Ruby SDK for [RewindRewind](https://rewindrewind.com). It captures
-exceptions and product events from plain Ruby programs and Rack applications
-without runtime gem dependencies.
-
-Rails applications should use the separate
-[`rewind_rewind-rails`](https://github.com/rewind-rewind/rewindrewind-rails) gem,
-which depends on this SDK and adds automatic framework integration.
-
-## Requirements
-
-Ruby 3.0 or newer.
+The official Ruby client for [RewindRewind](https://rewindrewind.com) — exception
+tracking and product events. It has a **framework-agnostic core** that works in
+any plain Ruby program (no Rails required, zero runtime gem dependencies) and a
+**separate, optional Rails integration** that loads automatically only when Rails
+is present.
 
 ## Installation
 
-Install from the RewindRewind gem index:
+Install from the RewindRewind gem index (no public RubyGems account needed):
 
 ```ruby
 # Gemfile
@@ -23,118 +17,120 @@ source "https://rewindrewind.com/gems" do
 end
 ```
 
-Then run `bundle install`. Without Bundler, run:
+```sh
+bundle install
+```
+
+Or without Bundler:
 
 ```sh
 gem install rewind_rewind --source https://rewindrewind.com/gems
 ```
 
-The SDK uses only Ruby's standard library, including `net/http`, `json`, and
-`uri`.
+The SDK uses only the Ruby standard library (`net/http`, `json`, `uri`).
 
-## Quick start
+## Quick start (plain Ruby)
 
 ```ruby
 require "rewind_rewind"
 
 RewindRewind.configure do |config|
-  config.api_key     = ENV.fetch("REWINDREWIND_PROJECT_KEY") # rrpub_xxx
-  config.environment = "production"
-  config.release     = ENV["GIT_SHA"]
-  config.tags        = { service: "ingest-worker" }
+  config.api_key     = ENV["REWINDREWIND_PROJECT_KEY"] # rrpub_...
+  config.environment = "production"                    # REQUIRED, <= 64 chars
+  config.release     = ENV["GIT_SHA"]                  # optional
+  config.tags        = { service: "ingest-worker" }    # merged into every payload
 end
 
 begin
   risky_operation!
-rescue => error
-  RewindRewind.capture_exception(error, tags: { queue: "critical" })
+rescue => e
+  RewindRewind.capture_exception(e, tags: { queue: "critical" })
   raise
 end
 ```
 
-Project keys start with `rrpub_` and are public ingestion credentials. Do not
-put an admin key, which starts with `rr_`, in application code.
+Everything you can set:
 
-## Configuration
+| Setting        | Default                                   | Notes |
+|----------------|-------------------------------------------|-------|
+| `api_key`      | `ENV["REWINDREWIND_PROJECT_KEY"]`         | `Authorization: Bearer <key>` |
+| `endpoint`     | `ENV["REWINDREWIND_ENDPOINT"]` or `https://rewindrewind.com` | trailing slash stripped |
+| `environment`  | `ENV["REWINDREWIND_ENVIRONMENT"]` / `RACK_ENV` / `RAILS_ENV` | **required**, truncated to 64 chars |
+| `release`      | `ENV["REWINDREWIND_RELEASE"]`             | |
+| `tags`         | `{}`                                      | merged into every capture |
+| `timeout`      | `ENV["REWINDREWIND_TIMEOUT"]` or `5.0` seconds | open/read/write timeout for one request, on the worker thread |
+| `background_worker_threads` | `ENV["REWINDREWIND_BACKGROUND_WORKER_THREADS"]` or `1` | `0` sends each capture on the calling thread |
+| `background_worker_max_queue` | `100`                        | a capture made while the queue is full is dropped |
+| `shutdown_timeout` | `2.0` seconds                         | how long the process waits at exit to deliver queued captures |
+| `max_retries`  | `2`                                       | extra background attempts after no answer, a 429, or a 5xx |
+| `enabled`      | `true`                                    | master kill switch |
+| `logger`       | `nil`                                     | gets `warn` on swallowed transport errors |
+| `project_root` | Bundler root / cwd                        | drives `in_app` frame detection |
 
-| Setting | Default | Notes |
-| --- | --- | --- |
-| `api_key` | `REWINDREWIND_PROJECT_KEY`, then `REWINDREWIND_API_KEY` | Required project key |
-| `endpoint` | `REWINDREWIND_ENDPOINT`, then `https://rewindrewind.com` | Trailing slash removed; explicit assignments require HTTPS except for localhost |
-| `environment` | `REWINDREWIND_ENVIRONMENT`, `RACK_ENV`, then `RAILS_ENV` | Required; trimmed and limited to 64 characters |
-| `release` | `REWINDREWIND_RELEASE` | Optional release or Git SHA |
-| `tags` | `{}` | Merged into exception tags and event properties |
-| `timeout` | `REWINDREWIND_TIMEOUT`, then `5.0` seconds | Open, read, and write timeout for one request, on the worker thread |
-| `background_worker_threads` | `REWINDREWIND_BACKGROUND_WORKER_THREADS`, then `1` | `0` sends each capture on the calling thread |
-| `background_worker_max_queue` | `100` | A capture made while the queue is full is dropped |
-| `shutdown_timeout` | `2.0` seconds | How long the process waits at exit to deliver queued captures |
-| `max_retries` | `2` | Extra background attempts after no answer, a 429, or a 5xx |
-| `enabled` | `true` | Set to `false` to disable all capture |
-| `logger` | `nil` | Receives warnings for swallowed failures |
-| `project_root` | Bundler root, then current directory | Used for `in_app` stack frames |
-| `sensitive_fields` | Built-in regular expression | Matching keys are redacted; set to `nil` to disable |
-| `excluded_exceptions` | `[]` | Class names to drop; matching includes subclasses and wrapped causes |
-
-If the key or environment is missing, or `enabled` is false, no client is built.
-Capture calls then return `false` without sending data.
+If `api_key` or `environment` is missing, or `enabled` is false, the client is
+**not** built and all capture calls become safe no-ops returning `false`.
 
 ## Capturing exceptions
 
 ```ruby
 RewindRewind.capture_exception(
   error,
-  level:       "error",
-  fingerprint: ["billing", "v2"],
-  tags:        { tenant: "acme" },
-  extra:       { invoice_id: 42 },
-  identity:    { id: "u_1", email: "a@example.com" },
-  request:     { method: "POST", path: "/charge" },
-  environment: "production",
-  release:     "web@1.4.3"
+  level:       "error",            # or "warning", "info"
+  fingerprint: ["billing", "v2"],  # optional dedupe override
+  tags:        { tenant: "acme" }, # merged over configured tags
+  extra:       { invoice_id: 42 }, # arbitrary structured context
+  identity:    { id: "u_1", email: "a@b.com" },
+  request:     { method: "POST", path: "/charge" }
 )
 ```
 
-Capture calls never raise into application code. They return `true` when the
-capture is queued, and `false` when the SDK is disabled, the exception is
-excluded, or the queue is full. Transport and serialization failures are logged
-when `logger` is configured.
+Captures **never raise** into your code. Transport failures are swallowed (and
+logged via `config.logger` if set), and the call returns `true`/`false`.
 
 ## Delivery
 
-A background thread sends captures, so the code that captures never waits on
-the network. This is the same model as sentry-ruby, and it needs no job
-processor:
+Captures are sent by a background thread, so the code that captures never
+waits on the network. This is the same model as sentry-ruby, and it needs no
+job processor:
 
-- The queue holds `background_worker_max_queue` captures. When it is full, a
-  capture is dropped and logged; the caller is never blocked.
-- The worker keeps one keep-alive connection. It retries a delivery that got no
-  answer, a 429, or a 5xx up to `max_retries` times with backoff.
-- The worker starts on the first capture and starts again after a fork, so each
-  Puma or Unicorn worker process sends its own captures.
+- A capture returns `true` as soon as it is queued. The queue holds
+  `background_worker_max_queue` captures; when it is full, a capture is dropped
+  (and logged) rather than blocking your code.
+- The worker keeps one keep-alive connection, and retries a delivery that got
+  no answer, a 429, or a 5xx, up to `max_retries` times with backoff.
+- It starts on the first capture and starts again after a fork, so each Puma or
+  Unicorn worker process sends its own captures.
 - At exit, the process waits up to `shutdown_timeout` seconds for the queue to
-  empty. Call `RewindRewind.flush` to wait at another point, for example at the
-  end of a short script.
+  empty. Call `RewindRewind.flush` to wait at another point (for example, at
+  the end of a short script).
 
 Every capture carries an `event_id`, and RewindRewind stores one copy per id.
-A retry from the worker or from your own code is never stored twice.
+A retry, from the worker or from your own code, is therefore never stored twice.
+
+### When you need the outcome
 
 Pass `sync: true` to send on the calling thread and get back whether the server
-accepted the capture. Pass a stable `event_id:`, such as the id of the record
-you deliver, so a job can retry freely. A value that is not a UUID is hashed to
-one:
+accepted the capture. Pass a stable `event_id:` (the id of the record you are
+delivering; a non-UUID value is hashed to a UUID) so a job can retry freely:
 
 ```ruby
-delivered = RewindRewind.capture_event(
-  app_event.name,
-  properties: app_event.properties,
-  event_id:   app_event.id,
-  sync:       true
-)
-raise DeliveryError, "RewindRewind rejected AppEvent #{app_event.id}" unless delivered
+class DeliverAppEventJob < ApplicationJob
+  retry_on DeliveryError, attempts: 5
+
+  def perform(app_event)
+    delivered = RewindRewind.capture_event(
+      app_event.name,
+      properties: app_event.properties,
+      event_id:   app_event.id,
+      sync:       true
+    )
+    raise DeliveryError, "RewindRewind rejected AppEvent #{app_event.id}" unless delivered
+  end
+end
 ```
 
-Set `background_worker_threads` to `0` to make every capture synchronous, for
-example in tests.
+Set `background_worker_threads = 0` to make every capture synchronous (for
+example in tests).
 
 ## Capturing events
 
@@ -148,59 +144,71 @@ RewindRewind.capture_event(
 )
 ```
 
-## Rack middleware
+## Rack apps (Sinatra, Roda, bare Rack, …)
+
+The middleware is pure Rack — no Rails involved:
 
 ```ruby
 # config.ru
 require "rewind_rewind"
 
-RewindRewind.configure do |config|
-  config.api_key     = ENV.fetch("REWINDREWIND_PROJECT_KEY")
-  config.environment = ENV.fetch("RACK_ENV", "production")
+RewindRewind.configure do |c|
+  c.api_key     = ENV["REWINDREWIND_PROJECT_KEY"]
+  c.environment = ENV["RACK_ENV"] || "production"
 end
 
 use RewindRewind::Rack
 run MyApp
 ```
 
-The middleware reports unhandled exceptions with the request method, path, URL,
-IP address, and user agent. It omits query strings, then re-raises the exception
-so normal application error handling remains intact.
+It reports unhandled exceptions (with request method/path/url/IP/user-agent
+context) and then re-raises so your own error handling is untouched.
 
-## Data safety
+## Rails
 
-Before sending a payload, the SDK recursively redacts values under sensitive
-keys in `extra`, `tags`, `identity`, `request`, and event `properties`. The default
-pattern covers passwords, secrets, tokens, authorization data, API and access
-keys, cookies, sessions, credentials, payment card data, SSNs, and private keys.
-Redacted values become `"[FILTERED]"`.
+Just add the gem. The bundled Railtie loads **only when Rails is defined** and:
 
-The SDK captures every exception class by default. If particular framework 4xx
-exceptions are known to be non-actionable for your application, opt into the
-suggested list:
+- defaults `environment` to `Rails.env` and `project_root` to `Rails.root`,
+- routes `config.logger` to `Rails.logger`,
+- inserts `RewindRewind::Rack` into the middleware stack,
+- subscribes to the Rails error reporter (`Rails.error`) so handled errors flow
+  through too.
+
+Set your key (and any tags/release) in an initializer:
 
 ```ruby
-config.excluded_exceptions =
-  RewindRewind::Configuration::SUGGESTED_EXCLUDED_EXCEPTIONS
+# config/initializers/rewind_rewind.rb
+RewindRewind.configure do |c|
+  c.api_key = Rails.application.credentials.rewind_rewind_key
+  c.release = ENV["GIT_SHA"]
+  c.tags    = { app: "store" }
+end
 ```
 
-You can also provide your own array or append entries with `+=`. Matching
-includes subclasses and wrapped causes.
+## How `in_app` frame detection works
 
-## Stack frame classification
-
-RewindRewind derives an issue's culprit from the first stack frame marked
-`in_app: true`, falling back to the last frame. The SDK marks a frame as
-application code only when its path is under `project_root` and outside gem,
-standard-library, vendored bundle, and version-manager paths. Set
-`project_root` to one or more absolute paths to override detection.
-
-## Development
-
-```sh
-bin/test
-```
+RewindRewind derives an issue's **culprit** from the first `in_app: true` stack
+frame (falling back to the last frame). The SDK therefore flags a frame as
+in-app only when its file path lives **under the configured `project_root`** and
+is **not** inside a gems / Ruby stdlib / `vendor/bundle` / version-manager path.
+This keeps culprits pointing at your application code instead of `net/http` or a
+dependency. Override detection by setting `config.project_root` to one or more
+absolute paths.
 
 ## License
 
 MIT
+
+## Process feedback
+
+With core gem 1.5 or later, set `REWINDREWIND_API_KEY` and `REWINDREWIND_PROJECT_ID` on the server, or set `config.admin_key` and `config.project_id`.
+
+```ruby
+identity = { output_kind: "sprite_sheet", output_id: job.id.to_s, identity_id: user.id.to_s }
+receipt = RewindRewind.submit_feedback(**identity, rating: "positive",
+  provenance: { output_produced_at: job.completed_at.iso8601 },
+  expected_revision: 0, idempotency_key: "#{job.id}:#{user.id}:1")
+current = RewindRewind.current_feedback(**identity)
+```
+
+Wait for the receipt before confirming a save. After a transport error, retry the same payload with the same idempotency key. Use `output_id:identity_id:revision` for each intended change. On a revision conflict, read the current answer before amending.

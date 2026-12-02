@@ -4,6 +4,7 @@ require_relative "rewind_rewind/version"
 require_relative "rewind_rewind/configuration"
 require_relative "rewind_rewind/client"
 require_relative "rewind_rewind/rack"
+require_relative "rewind_rewind/feedback"
 
 # RewindRewind Ruby SDK.
 #
@@ -88,6 +89,23 @@ module RewindRewind
       @client.capture_event(type, **options)
     rescue StandardError => e
       log_internal_failure(:capture_event, e)
+      false
+    end
+
+    def submit_feedback(**answer)
+      FeedbackClient.new.submit_feedback(**answer)
+    end
+
+    def current_feedback(**identity)
+      FeedbackClient.new.current_feedback(**identity)
+    end
+
+    def identify(**options)
+      return false unless configured?
+
+      @client.identify(**options)
+    rescue StandardError => e
+      log_internal_failure(:identify, e)
       false
     end
 

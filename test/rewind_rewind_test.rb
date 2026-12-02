@@ -16,6 +16,36 @@ class RewindRewindTest < Minitest::Test
     RewindRewind.reset!
   end
 
+  def test_feedback_uses_admin_credentials_and_production_time_defaults
+    with_server(2) do |endpoint, requests|
+      RewindRewind.configure do |config|
+        config.endpoint = endpoint
+        config.admin_key = "rr_admin"
+        config.project_id = "p1"
+        config.environment = "production"
+      end
+      identity = { output_kind: "job", output_id: "job1", identity_id: "u1" }
+      assert_equal true, RewindRewind.submit_feedback(**identity, rating: "positive", provenance: { output_produced_at: 123 })["ok"]
+      assert_equal "Bearer rr_admin", requests.first[:headers]["authorization"]
+      assert_equal "production", requests.first[:body]["provenance"]["environment"]
+      RewindRewind.current_feedback(**identity)
+      assert_equal "/api/projects/p1/feedback/current?output_kind=job&output_id=job1&identity_id=u1", requests.last[:path]
+    end
+  end
+
+  def test_identify_posts_a_link_without_an_event
+    with_server(1) do |endpoint, requests|
+      RewindRewind.configure do |c|
+        c.api_key = "rrpub_test"
+        c.endpoint = endpoint
+        c.environment = "test"
+      end
+      assert_equal true, RewindRewind.identify(email: "a@example.com", identity_id: "u1", org_id: "org1", sync: true)
+      assert_equal "/v1/identify", requests[0][:path]
+      assert_equal({ "email" => "a@example.com", "identityId" => "u1", "orgId" => "org1" }, requests[0][:body])
+    end
+  end
+
   # --- Backtrace / in_app detection -----------------------------------------
 
   def test_in_app_detection_app_vs_gem_vs_stdlib
@@ -548,8 +578,8 @@ class RewindRewindTest < Minitest::Test
           _method, path, = request_line.split(" ")
           headers = read_headers(socket)
           body = socket.read(headers.fetch("content-length", "0").to_i)
-          requests << { path: path, headers: headers, body: JSON.parse(body) }
-          socket.write("HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\":true}")
+          requests << { path: path, headers: headers, body: body.empty? ? nil : JSON.parse(body) }
+          socket.write("HTTP/1.1 202 Accepted\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
         ensure
           socket.close
         end

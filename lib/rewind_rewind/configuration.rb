@@ -75,6 +75,7 @@ module RewindRewind
     attr_accessor :api_key
 
     # @return [String] base URL, without a trailing slash.
+    attr_accessor :admin_key, :project_id
     attr_reader :endpoint
 
     # @return [String] deploy environment (REQUIRED by the wire protocol).
@@ -127,6 +128,8 @@ module RewindRewind
 
     def initialize
       @api_key     = ENV["REWINDREWIND_PROJECT_KEY"] || ENV["REWINDREWIND_API_KEY"]
+      @admin_key = ENV["REWINDREWIND_API_KEY"]
+      @project_id = ENV["REWINDREWIND_PROJECT_ID"]
       @endpoint    = (ENV["REWINDREWIND_ENDPOINT"] || DEFAULT_ENDPOINT).sub(%r{/+\z}, "")
       @environment = ENV["REWINDREWIND_ENVIRONMENT"] || ENV["RACK_ENV"] || ENV["RAILS_ENV"]
       @release     = ENV["REWINDREWIND_RELEASE"]

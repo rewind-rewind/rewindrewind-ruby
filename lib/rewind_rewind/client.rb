@@ -136,6 +136,14 @@ module RewindRewind
       false
     end
 
+    # Link a CRM lead. Identity capture remains per-request for thread safety.
+    def identify(email:, identity_id:, org_id: nil, sync: false)
+      deliver("/v1/identify", { email: email, identityId: identity_id, orgId: org_id }, sync)
+    rescue StandardError => e
+      log_failure(:identify, e)
+      false
+    end
+
     private
 
     # True when the exception (or any of its ancestors), or anything in its
