@@ -4,12 +4,21 @@ $LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
 
 require "json"
 require "minitest/autorun"
+require "minitest/mock"
 require "socket"
 require "rewind_rewind"
 
 # These tests read what the server received right after capturing, so they
 # send synchronously; BackgroundDeliveryTest covers the background worker.
 ENV["REWINDREWIND_BACKGROUND_WORKER_THREADS"] = "0"
+
+module ActionView
+  class Template
+    class Error < StandardError; end
+  end
+end
+
+class ConnectionNotEstablished < StandardError; end
 
 class RewindRewindTest < Minitest::Test
   def teardown
@@ -253,6 +262,60 @@ class RewindRewindTest < Minitest::Test
 
       assert_equal 2, requests.length, "two distinct exception objects must each send"
     end
+  end
+
+  def test_template_error_and_its_cause_are_one_capture_when_middleware_reports_first
+    captured = []
+    RewindRewind.stub(:capture_exception, ->(error, **) { captured << error; true }) do
+      middleware = RewindRewind::Rack.new(->(_env) { render_template_with_lost_connection })
+      wrapper = assert_raises(ActionView::Template::Error) { middleware.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/") }
+
+      assert RewindRewind.already_reported?(wrapper.cause),
+             "Rails reports the unwrapped cause next; it must be recognised as reported"
+    end
+
+    assert_equal [ConnectionNotEstablished], captured.map(&:class)
+  end
+
+  def test_template_error_is_skipped_when_its_cause_was_reported_first
+    wrapper = begin
+      render_template_with_lost_connection
+    rescue ActionView::Template::Error => e
+      e
+    end
+    RewindRewind.mark_reported!(wrapper.cause)
+
+    captured = []
+    RewindRewind.stub(:capture_exception, ->(error, **) { captured << error; true }) do
+      middleware = RewindRewind::Rack.new(->(_env) { raise wrapper })
+      assert_raises(ActionView::Template::Error) { middleware.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/") }
+    end
+
+    assert_empty captured
+  end
+
+  def test_truncated_backtrace_keeps_the_innermost_app_frame
+    config = RewindRewind::Configuration.new
+    config.project_root = "/srv/app"
+    gems = "/srv/app/.gems/ruby/3.4.0/gems"
+    backtrace = Array.new(70) { |i| "#{gems}/activerecord-8.1.4.1/lib/active_record/frame_#{i}.rb:#{i + 1}:in 'Frame#call'" }
+    backtrace.insert(64, "/srv/app/app/controllers/pages_controller.rb:12:in 'PagesController#show'")
+
+    frames = RewindRewind::Backtrace.parse(backtrace, config, limit: 50)
+
+    assert_equal 50, frames.length
+    assert_equal "#{gems}/activerecord-8.1.4.1/lib/active_record/frame_0.rb", frames.first[:filename]
+    app_frame = frames.find { |frame| frame[:in_app] }
+    refute_nil app_frame, "the app frame beyond the innermost 50 must survive truncation"
+    assert_equal "PagesController#show", app_frame[:function]
+  end
+
+  def test_short_backtrace_is_unchanged_by_truncation
+    config = RewindRewind::Configuration.new
+    config.project_root = "/srv/app"
+    backtrace = ["/srv/app/app.rb:1:in 'a'", "/usr/lib/ruby/3.4.0/json.rb:2:in 'b'"]
+
+    assert_equal %w[a b], RewindRewind::Backtrace.parse(backtrace, config, limit: 50).map { |frame| frame[:function] }
   end
 
   def test_guard_helpers_never_raise_on_frozen_or_odd_objects
@@ -566,6 +629,12 @@ class RewindRewindTest < Minitest::Test
 
   private
 
+  def render_template_with_lost_connection
+    raise ConnectionNotEstablished, "Connection refused"
+  rescue ConnectionNotEstablished => e
+    raise ActionView::Template::Error, e.message
+  end
+
   def with_server(expected_requests)
     server = TCPServer.new("127.0.0.1", 0)
     requests = []
@@ -710,7 +779,7 @@ class BackgroundDeliveryTest < Minitest::Test
     RewindRewind.capture_event("b")
     assert RewindRewind.flush(5)
     assert_equal [500, 500, 400], server.take(3).map { |attempt| attempt[:status] }
-    assert_nil server.requests.pop(timeout: 0.2)
+    assert_empty server.requests
   ensure
     server&.close
   end

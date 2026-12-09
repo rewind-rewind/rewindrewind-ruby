@@ -23,16 +23,22 @@ module RewindRewind
       @app.call(env)
     rescue Exception => error # rubocop:disable Lint/RescueException
       # If another path (e.g. the Rails error subscriber) already captured this
-      # exact exception object, don't duplicate it — just re-raise. Otherwise
-      # capture (with our request context), mark it, then re-raise.
+      # exception or its cause, don't duplicate it — just re-raise. Otherwise
+      # capture (with our request context), mark the chain, then re-raise.
       raise if RewindRewind.already_reported?(error)
 
-      RewindRewind.capture_exception(error, request: request_context(env))
+      RewindRewind.capture_exception(reportable(error), request: request_context(env))
       RewindRewind.mark_reported!(error)
       raise
     end
 
+    WRAPPER_EXCEPTIONS = ["ActionView::Template::Error"].freeze
+
     private
+
+    def reportable(error)
+      WRAPPER_EXCEPTIONS.include?(error.class.name) && error.cause ? error.cause : error
+    end
 
     # Query strings routinely carry secrets (reset tokens, session ids, API
     # keys), so we deliberately drop them from the auto-captured request: the

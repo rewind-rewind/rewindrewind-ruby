@@ -188,7 +188,9 @@ end
 ## How `in_app` frame detection works
 
 RewindRewind derives an issue's **culprit** from the first `in_app: true` stack
-frame (falling back to the last frame). The SDK therefore flags a frame as
+frame. When no frame is in-app, the issue groups by exception type and message
+alone. The SDK sends at most 50 frames; when a deep stack puts the first in-app
+frame past that limit, it keeps the frames around it. The SDK therefore flags a frame as
 in-app only when its file path lives **under the configured `project_root`** and
 is **not** inside a gems / Ruby stdlib / `vendor/bundle` / version-manager path.
 This keeps culprits pointing at your application code instead of `net/http` or a

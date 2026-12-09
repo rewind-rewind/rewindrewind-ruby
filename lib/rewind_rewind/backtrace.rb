@@ -5,7 +5,8 @@ module RewindRewind
   # decides which frames are "in app".
   #
   # The RewindRewind server derives an issue's culprit from the *first*
-  # `in_app: true` frame (falling back to the last frame). Getting in_app
+  # `in_app: true` frame, and groups a stack with no app frame by type and
+  # message alone. Getting in_app
   # detection right is therefore the single most important fidelity concern
   # for the SDK: application frames must be flagged true and gem/stdlib/vendor
   # frames must be flagged false, so that culprits point at the host app's
@@ -33,13 +34,23 @@ module RewindRewind
 
     module_function
 
+    APP_WINDOW = 10
+
     # @param backtrace [Array<String>, nil] raw `exception.backtrace`
     # @param config [RewindRewind::Configuration]
     # @param limit [Integer] maximum number of frames to serialise
     # @return [Array<Hash>] ordered frames, innermost (raise site) first
     def parse(backtrace, config, limit: 50)
       roots = config.project_root
-      Array(backtrace).first(limit).map { |line| frame_for(line, roots) }.compact
+      frames = Array(backtrace).map { |line| frame_for(line, roots) }.compact
+      return frames if frames.length <= limit
+
+      app_index = frames.index { |frame| frame[:in_app] }
+      return frames.first(limit) if app_index.nil? || app_index < limit
+
+      window = [APP_WINDOW, limit].min
+      start = [app_index, frames.length - window].min
+      frames.first(limit - window) + frames[start, window]
     end
 
     # @return [Hash, nil] a single serialised frame, or nil if unparseable

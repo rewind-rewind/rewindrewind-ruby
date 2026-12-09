@@ -120,30 +120,30 @@ module RewindRewind
       false
     end
 
-    # Mark an exception object as already reported, so that a second capture
-    # path (e.g. the Rack middleware vs. the Rails error subscriber) can skip
-    # it. Tags the exception itself with an instance variable. Defensive: some
-    # exception objects are frozen or otherwise reject ivar mutation, so any
-    # failure is swallowed — at worst we lose dedup and fall back to the old
-    # (latent) double-capture behaviour.
+    # Mark an exception and every exception in its `cause` chain as already
+    # reported, so that a second capture path can skip it. Rails reports one
+    # request failure twice: the Rack middleware sees the
+    # ActionView::Template::Error wrapper, while Rails.error receives the
+    # unwrapped cause. Marking the chain makes either order one capture.
+    # Defensive: some exception objects are frozen or otherwise reject ivar
+    # mutation, so any failure is swallowed.
     #
     # @param error [Object] the exception object
     # @return [void]
     def mark_reported!(error)
-      return unless error.is_a?(Object)
-
-      error.instance_variable_set(:@__rewind_rewind_reported, true)
-      nil
-    rescue StandardError, FrozenError
+      cause_chain(error).each do |link|
+        link.instance_variable_set(:@__rewind_rewind_reported, true)
+      rescue StandardError, FrozenError
+        nil
+      end
       nil
     end
 
     # @param error [Object] the exception object
-    # @return [Boolean] whether {#mark_reported!} has tagged this exact object.
+    # @return [Boolean] whether {#mark_reported!} has tagged this object or any
+    #   exception in its `cause` chain.
     def already_reported?(error)
-      return false unless error.is_a?(Object)
-
-      !!error.instance_variable_get(:@__rewind_rewind_reported)
+      cause_chain(error).any? { |link| link.instance_variable_get(:@__rewind_rewind_reported) }
     rescue StandardError
       false
     end
@@ -172,6 +172,18 @@ module RewindRewind
 
     def mutex
       @mutex ||= Mutex.new
+    end
+
+    CAUSE_CHAIN_LIMIT = 10
+
+    def cause_chain(error)
+      chain = []
+      current = error
+      while current.is_a?(Exception) && chain.length < CAUSE_CHAIN_LIMIT && !chain.include?(current)
+        chain << current
+        current = current.cause
+      end
+      chain
     end
 
     def log_internal_failure(context, error)
